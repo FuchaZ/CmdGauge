@@ -208,3 +208,77 @@ def test_body_size_limit(http_env):
     except urllib.error.HTTPError as exc:
         status = exc.code
     assert status == 400
+
+
+# ---------------------------------------------------------------------------
+# 浏览器授权登录 / CLI 凭证导入 (v1.0.7)
+# ---------------------------------------------------------------------------
+
+
+def test_browser_auth_flow_lifecycle(http_env, monkeypatch):
+    """发起 -> 等待 -> 取消: 不真开浏览器, 不触上游."""
+    port = http_env["port"]
+    server = http_env["server"]
+    monkeypatch.setattr("webbrowser.open", lambda *a, **k: True)
+    st, body, _ = _call(port, "POST", "/api/login/browser?mode=add")
+    assert st == 200 and body["ok"] is True
+    assert "commandcode.ai/studio/auth/cli" in body["url"]
+    st, status, _ = _call(port, "GET", "/api/login/browser/status")
+    assert st == 200 and status["phase"] == "waiting" and status["callback_running"] is True
+    # 单飞: 再发起 -> 409 语义 (ok=False)
+    st, again, _ = _call(port, "POST", "/api/login/browser?mode=add")
+    assert again["ok"] is False and "进行中" in again["error"]
+    # 取消 -> 终态
+    st, c, _ = _call(port, "POST", "/api/login/browser/cancel")
+    assert c["ok"] is True
+    st, status, _ = _call(port, "GET", "/api/login/browser/status")
+    assert status["phase"] == "canceled"
+    # 结束后可再次发起
+    st, body, _ = _call(port, "POST", "/api/login/browser?mode=add")
+    assert body["ok"] is True
+    _call(port, "POST", "/api/login/browser/cancel")
+    server._browser_auth_meta.update(phase="idle", error="")
+
+
+def test_cli_login_success(http_env, monkeypatch):
+    """CLI 凭证导入: 校验后入库为 apikey 账号并切换活跃."""
+    port = http_env["port"]
+    server = http_env["server"]
+    db = http_env["db"]
+    monkeypatch.setattr(server, "read_cli_auth", lambda: {
+        "ok": True, "api_key": "sk-cli-test", "user_name": "dave",
+        "user_id": "", "key_name": "", "error": "",
+    })
+    monkeypatch.setattr(server, "apikey_identity", lambda key: {"login": "dave", "org_id": "org-9"})
+    st, body, _ = _call(port, "POST", "/api/login/cli?mode=add")
+    assert st == 200 and body["ok"] is True
+    assert body["login"] == "dave" and body["auth_type"] == "apikey"
+    cred = db.get_account_credentials(body["id"])
+    assert cred[0] == "sk-cli-test" and cred[3] == "apikey"
+    st, dash, _ = _call(port, "GET", "/api/dashboard?range=all")
+    assert dash["auth_type"] == "apikey"
+
+
+def test_cli_login_invalid(http_env, monkeypatch):
+    port = http_env["port"]
+    server = http_env["server"]
+    monkeypatch.setattr(server, "read_cli_auth", lambda: {
+        "ok": False, "error": "未找到官方 CLI 凭证: 请先运行 commandcode login", "api_key": "",
+    })
+    st, body, _ = _call(port, "POST", "/api/login/cli?mode=add")
+    assert st == 400 and "commandcode login" in body["error"]
+
+
+def test_cli_login_key_rejected_by_upstream(http_env, monkeypatch):
+    port = http_env["port"]
+    server = http_env["server"]
+    monkeypatch.setattr(server, "read_cli_auth", lambda: {
+        "ok": True, "api_key": "sk-bad", "user_name": "", "user_id": "", "key_name": "", "error": "",
+    })
+
+    def boom(key):  # noqa: ARG001
+        raise server.AuthError("API Key 无效或已过期, 请重新登录 (HTTP 401)")
+
+    monkeypatch.setattr(server, "apikey_identity", boom)
+    st, body, _ = _call(port, "POST", "/api/login/cli?mode=add")
+    assert st == 400 and "无效" in body["error"]

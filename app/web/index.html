@@ -151,8 +151,10 @@
       <div class="card set">
         <div class="card-h"><h3 data-i18n="setAccount">Command Code 账户</h3>
           <div class="ph-right">
-            <button class="btn" id="btn-add-apikey" data-i18n="apikeyLogin">使用 API Key 登录</button>
             <button class="btn" id="btn-add-user" data-i18n="addUser">添加用户</button>
+            <button class="btn" id="btn-add-browser" data-i18n="browserAuthShort">浏览器授权</button>
+            <button class="btn" id="btn-add-cli" data-i18n="cliImport" title="读取官方 CLI 已登录的凭证 (~/.commandcode/auth.json)">导入 CLI 登录</button>
+            <button class="btn" id="btn-add-apikey" data-i18n="apikeyLogin">使用 API Key 登录</button>
           </div>
         </div>
         <div id="users-list" class="users-list"></div>
@@ -233,6 +235,7 @@
         </ul>
         <button class="btn btn-primary btn-lg" id="btn-login" data-i18n="loginBtn">立即登录</button>
         <p class="login-note" data-i18n="loginNote">点击后将打开 commandcode.ai 官方登录页完成登录。</p>
+        <button class="btn btn-ghost" id="btn-login-browser" data-i18n="browserAuth">浏览器授权登录</button>
         <button class="btn btn-ghost" id="btn-login-apikey" data-i18n="apikeyLogin">使用 API Key 登录</button>
         <button class="btn btn-ghost" id="btn-quit-app" data-i18n="quitApp">退出应用</button>
       </div>

@@ -51,10 +51,12 @@ def test_check_update_has_update():
 
 
 def test_check_update_same_version():
-    updater._fetch_json = lambda url: {"tag_name": "1.0.5"}   # 与 __version__ 相同
+    # 动态取当前版本: 版本号递增后本用例语义仍成立 (不随硬编码过期)
+    updater._fetch_json = lambda url: {"tag_name": updater.__version__}
     try:
         out = updater.check_update()
         assert out["has_update"] is False
+        assert out["latest"] == updater.__version__
     finally:
         _restore(updater)
 

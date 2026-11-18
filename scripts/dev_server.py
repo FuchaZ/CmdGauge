@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import time
+import webbrowser
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -88,6 +89,18 @@ def main() -> None:
     args = ap.parse_args()
 
     server.fetch_quota_any = _fake_quota
+    server.apikey_identity = lambda key: {"login": "browser-auth-user", "org_id": ""}
+    server.read_cli_auth = lambda: {"ok": False,
+                                    "error": "未找到官方 CLI 凭证: 请先运行 commandcode login"}
+    # E2E 专用: 不真开浏览器, 把授权 URL 落盘供测试驱动本地回调
+    auth_url_file = os.path.join(_tmpdir, "auth_url.txt")
+
+    def _capture_auth_url(url, *a, **k):  # noqa: ARG001
+        with open(auth_url_file, "w", encoding="utf-8") as fh:
+            fh.write(url)
+        return True
+
+    webbrowser.open = _capture_auth_url
     if args.seed:
         seed()
     host, port = server.start_server(port=args.port, with_scheduler=False)

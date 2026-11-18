@@ -12,6 +12,7 @@ from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__, db
+from .browser_login import BrowserAuthServer, read_cli_auth
 from .commandcode_api import (
     AUTH_APIKEY,
     AUTH_COOKIE,
@@ -514,6 +515,113 @@ def sync_all_async(mode: str) -> None:
 _on_open_login: Optional[Callable[[str], None]] = None
 _server: Optional[ThreadingHTTPServer] = None
 
+# ---------------------------------------------------------------------------
+# 浏览器授权登录 (复用系统浏览器已有登录态) + CLI 凭证导入
+# ---------------------------------------------------------------------------
+
+_browser_auth_lock = threading.Lock()
+_browser_auth: Optional["BrowserAuthServer"] = None
+_browser_auth_meta: dict[str, Any] = {
+    "phase": "idle",   # idle | waiting | saving | done | failed | canceled
+    "error": "",
+    "mode": "relogin",
+    "account": None,   # 成功入库后的 {id, name, login, auth_type}
+}
+
+
+def _save_apikey_account(mode: str, key: str, login: str, org_id: str) -> tuple[int, str]:
+    """把校验过的 API Key 入库 (add=新账号 / relogin=活跃账号), 返回 (aid, name)."""
+    if mode == "add":
+        aid = db.add_account(key, login, org_id, AUTH_APIKEY, switch=True)
+    else:
+        db.save_token(key, login, org_id, AUTH_APIKEY)
+        aid = db.get_active_account_id()
+    if aid:
+        _quota_cache.pop(aid, None)  # 认证方式变了, 丢弃旧配额缓存
+    sync_all_async("full")
+    name = ""
+    for acc in db.list_accounts():
+        if acc["id"] == aid:
+            name = acc.get("name") or ""
+            break
+    return aid, name
+
+
+def _browser_auth_begin(mode: str) -> dict:
+    """发起浏览器授权: 起本地回调服务器 + 打开系统浏览器, 后台线程收尾入库."""
+    global _browser_auth
+    with _browser_auth_lock:
+        if _browser_auth is not None and _browser_auth.snapshot()["running"]:
+            snap = _browser_auth.snapshot()
+            return {"ok": False, "error": "已有授权流程进行中", "phase": snap["status"]}
+        auth = BrowserAuthServer()
+        _browser_auth = auth
+        _browser_auth_meta.update(phase="waiting", error="", mode=mode, account=None)
+    url = auth.start()
+    try:
+        import webbrowser
+
+        webbrowser.open(url)
+        opened = True
+    except Exception:  # noqa: BLE001
+        opened = False
+    if not opened:
+        # 打不开系统浏览器也要让用户能手动复制 URL 完成授权
+        _browser_auth_meta["error"] = "无法自动打开系统浏览器, 请复制授权页地址手动打开"
+
+    def watcher() -> None:
+        try:
+            snap = auth.wait()
+            if snap["status"] != "done":
+                phase = snap["status"] if snap["status"] in ("canceled", "failed") else "failed"
+                _browser_auth_meta.update(phase=phase, error=snap["error"] or "授权未完成")
+                return
+            _browser_auth_meta["phase"] = "saving"
+            key = str(snap["result"].get("api_key") or "").strip()
+            if not key:
+                _browser_auth_meta.update(phase="failed", error="授权回调没有带回 key")
+                return
+            try:
+                ident = apikey_identity(key)   # /alpha/whoami: 校验 + 身份
+            except AuthError as exc:
+                _browser_auth_meta.update(phase="failed", error=str(exc))
+                return
+            except CmdAPIError as exc:
+                _browser_auth_meta.update(phase="failed", error=str(exc))
+                return
+            login = str(snap["result"].get("user_name") or ident.get("login") or "")
+            aid, name = _save_apikey_account(_browser_auth_meta.get("mode") or "relogin",
+                                             key, login, str(ident.get("org_id") or ""))
+            _browser_auth_meta.update(
+                phase="done", error="",
+                account={"id": aid, "name": name, "login": login, "auth_type": AUTH_APIKEY},
+            )
+        except Exception as exc:  # noqa: BLE001
+            _browser_auth_meta.update(phase="failed", error=str(exc))
+        finally:
+            db.close_thread_conn()
+
+    threading.Thread(target=watcher, daemon=True, name="cmdgauge-browser-auth-watch").start()
+    return {"ok": True, "url": url, "phase": "waiting",
+            "warning": _browser_auth_meta["error"]}
+
+
+def _browser_auth_status() -> dict:
+    with _browser_auth_lock:
+        meta = dict(_browser_auth_meta)
+        if _browser_auth is not None:
+            meta["callback_running"] = _browser_auth.snapshot()["running"]
+        else:
+            meta["callback_running"] = False
+    return {"ok": True, **meta}
+
+
+def _browser_auth_cancel() -> dict:
+    with _browser_auth_lock:
+        if _browser_auth is not None:
+            _browser_auth.cancel()
+    return {"ok": True}
+
 
 def set_login_callback(callback: Callable[[str], None]) -> None:
     """由 main.py 注册: 前端请求登录时触发窗口跳转.
@@ -766,6 +874,44 @@ def _handle_api(handler: BaseHTTPRequestHandler, path: str, query: dict[str, lis
             {"ok": True, "id": aid, "login": login, "org_id": org_id,
              "auth_type": AUTH_APIKEY},
         )
+        return
+
+    if route == "/api/login/browser" and method == "POST":
+        mode = (query.get("mode") or ["relogin"])[0]
+        if mode not in ("relogin", "add"):
+            _json_response(handler, {"ok": False, "error": "invalid mode"}, 400)
+            return
+        _json_response(handler, _browser_auth_begin(mode))
+        return
+
+    if route == "/api/login/browser/status" and method == "GET":
+        _json_response(handler, _browser_auth_status())
+        return
+
+    if route == "/api/login/browser/cancel" and method == "POST":
+        _json_response(handler, _browser_auth_cancel())
+        return
+
+    if route == "/api/login/cli" and method == "POST":
+        # 复用官方 CLI 的登录: 只读 ~/.commandcode/auth.json, 校验后入库
+        mode = (query.get("mode") or ["relogin"])[0]
+        if mode not in ("relogin", "add"):
+            _json_response(handler, {"ok": False, "error": "invalid mode"}, 400)
+            return
+        cred = read_cli_auth()
+        if not cred.get("ok"):
+            _json_response(handler, {"ok": False, "error": cred.get("error") or "读取 CLI 凭证失败"}, 400)
+            return
+        key = str(cred.get("api_key") or "").strip()
+        try:
+            ident = apikey_identity(key)
+        except (AuthError, CmdAPIError) as exc:
+            _json_response(handler, {"ok": False, "error": str(exc)}, 400)
+            return
+        login = str(cred.get("user_name") or ident.get("login") or "")
+        aid, name = _save_apikey_account(mode, key, login, str(ident.get("org_id") or ""))
+        _json_response(handler, {"ok": True, "id": aid, "name": name, "login": login,
+                                 "auth_type": AUTH_APIKEY})
         return
 
     # ---------------- 多账号管理 ----------------

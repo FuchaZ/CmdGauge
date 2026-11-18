@@ -2,6 +2,28 @@
 
 > 每个版本对应一个 GitHub Release；exe 一律在 `app/__init__.py` 的 `__version__` 改完之后重新打包。
 
+## v1.0.7
+
+**浏览器授权登录（复用系统浏览器登录态）+ CLI 凭证导入**
+
+- **新增「浏览器授权登录」**：欢迎页与设置页均可一键发起 —— 后端在 `127.0.0.1` 随机端口起
+  本地回调服务器，系统默认浏览器打开官方授权页 `commandcode.ai/studio/auth/cli`（与官方 CLI
+  同款 loopback 授权流程，协议对齐 magpie 插件实现）。你在浏览器里已登录 commandcode.ai 的
+  会话**直接复用**，点一下批准即可，无需再输账号密码；官网把 API Key 回发到本地回调，后端
+  校验（`/alpha/whoami`）后自动入库并切换为活跃账号
+  - 授权弹窗实时显示进度（等待批准 → 校验保存），支持中途取消；`state` 随机数防伪造回调，
+    Origin 白名单（commandcode.ai）+ 回调体 10 KB 上限，凭证不写日志
+  - 产出为 **API Key 模式**（额度 + 账单汇总）；请求级明细是上游 `/alpha/*` 不提供的，
+    界面已明确标注（需要完整明细请用内置 WebView 登录）
+- **新增「导入 CLI 登录」**：只读官方 CLI 的 `~/.commandcode/auth.json`（`commandcode login`
+  保存的凭证，只读不修改），校验后入库 —— CLI 已登录过的话，本应用一键复用同一账号
+- **测试**：pytest 92 → **110**（新增 `tests/test_browser_login.py` 14 个：回调协议 state 校验/
+  form+JSON 双提交/拒绝/超时/重复回调 409/CORS 白名单/取消；HTTP 层 4 个：发起-等待-取消
+  生命周期/单飞、CLI 导入成功/凭证缺失/上游拒绝）
+- **E2E 实测**（Playwright + 打桩）：点按钮 → 弹窗 → 模拟官网回调 → 自动入库切换账号 →
+  顶栏/dashboard 跟随；CLI 导入错误提示、取消流程、控制台 0 代码错误
+- 协议参考：[magpie-community/plugins commandcode](https://github.com/magpie-community/plugins/tree/main/packages/commandcode)
+
 ## v1.0.6
 
 **缺陷修复 + 测试加固 (2026-11-18 全量体检)**

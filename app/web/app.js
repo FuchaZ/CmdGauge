@@ -112,6 +112,13 @@ const I18N = {
     loggedOut: "已退出登录",
     logoutUserConfirm: "将退出「{name}」并清除其本地用量数据与同步记录，确定？",
     authExpired: "登录已过期，请重新登录",
+    browserAuth: "浏览器授权登录", browserAuthShort: "浏览器授权", browserAuthDesc: "在系统默认浏览器里批准一次授权，复用你已有的 commandcode.ai 登录态，无需再输入账号密码",
+    browserAuthWaiting: "等待在浏览器中批准…", browserAuthSaving: "校验 Key 并保存账号…",
+    browserAuthDone: "浏览器授权成功", browserAuthCanceled: "授权已取消",
+    browserAuthNote: "浏览器授权拿到的是 API Key（额度与账单汇总）；请求级明细请用「立即登录」的内置窗口捕获会话",
+    browserAuthOpenFail: "无法自动打开系统浏览器，请手动打开授权页：", cliImport: "导入 CLI 登录",
+    cliImportDesc: "读取官方 CLI（commandcode login）已保存的凭证，只读不修改",
+    cliImportOk: "已导入 CLI 登录的账号", cliImportFail: "导入 CLI 凭证失败",
   },
   en: {
     syncing: "Syncing", themeDark: "Dark", themeLight: "Light", refresh: "Refresh",
@@ -219,6 +226,13 @@ const I18N = {
     loggedOut: "Signed out",
     logoutUserConfirm: "Sign out \"{name}\" and remove their local usage data and sync history?",
     authExpired: "Session expired — please sign in again",
+    browserAuth: "Sign in via Browser", browserAuthShort: "Browser Auth", browserAuthDesc: "Approve once in your default browser to reuse your existing commandcode.ai session — no passwords needed",
+    browserAuthWaiting: "Waiting for approval in your browser…", browserAuthSaving: "Verifying key and saving account…",
+    browserAuthDone: "Signed in via browser", browserAuthCanceled: "Authorization canceled",
+    browserAuthNote: "Browser auth yields an API key (quota & billing summary). For per-request records use the built-in window via \"Login Now\"",
+    browserAuthOpenFail: "Couldn't open the system browser — open this URL manually: ", cliImport: "Import CLI Login",
+    cliImportDesc: "Reads the credential saved by the official CLI (commandcode login), read-only",
+    cliImportOk: "Imported CLI account", cliImportFail: "Failed to import CLI credential",
   },
 };
 let lang = "zh";
@@ -1535,6 +1549,71 @@ function promptApiKey(mode = "relogin") {
   }
 }
 
+/* ---------------- 浏览器授权登录 (复用系统浏览器登录态) ----------------
+   官方 CLI 同款 loopback 授权: 后端起本地回调服务器并打开系统默认浏览器,
+   弹窗轮询 /api/login/browser/status; 用户在自己浏览器里批准后官网把
+   API Key 回发到 127.0.0.1 回调, 后端校验入库。 */
+let browserAuthTimer = null;
+function stopBrowserAuthPoll() {
+  if (browserAuthTimer) { clearInterval(browserAuthTimer); browserAuthTimer = null; }
+}
+function promptBrowserAuth(mode = "relogin") {
+  stopBrowserAuthPoll();
+  fetch(`/api/login/browser?mode=${mode}`, { method: "POST" })
+    .then((r) => r.json())
+    .then((r) => {
+      if (!r.ok) { toast(r.error || t("loadFailed"), "err"); return; }
+      let note = t("browserAuthWaiting");
+      if (r.warning) note = `${t("browserAuthOpenFail")}<br><span class="mono-note">${escapeHtml(r.url)}</span>`;
+      showModal({
+        title: t("browserAuth"),
+        message: `<div class="hint" style="line-height:1.6">${t("browserAuthDesc")}<br><br>${t("browserAuthNote")}</div>`
+          + `<div class="hint" style="margin-top:10px;font-weight:600">${note}</div>`,
+        okText: t("browserAuthCanceled"),
+        cancelText: "",
+        onOk: async () => {
+          stopBrowserAuthPoll();
+          await fetch("/api/login/browser/cancel", { method: "POST" }).catch(() => {});
+        },
+      });
+      browserAuthTimer = setInterval(async () => {
+        try {
+          const st = await (await fetch("/api/login/browser/status")).json();
+          if (st.phase === "saving") {
+            document.getElementById("modal-message").lastElementChild.textContent = t("browserAuthSaving");
+          } else if (st.phase === "done") {
+            stopBrowserAuthPoll();
+            document.getElementById("modal-overlay").hidden = true;
+            toast(`${t("browserAuthDone")}${st.account && st.account.name ? " · " + st.account.name : ""}`);
+            showLoginOverlay(false);
+            await loadDashboard();
+            renderSettings().catch(() => {});
+            if (state.page === "overview") loadOverview(true).catch(() => {});
+          } else if (st.phase === "failed" || st.phase === "canceled") {
+            stopBrowserAuthPoll();
+            document.getElementById("modal-overlay").hidden = true;
+            toast(st.error || t("browserAuthCanceled"), st.phase === "canceled" ? "ok" : "err");
+          }
+        } catch (e) { /* 下轮再试 */ }
+      }, 1500);
+    })
+    .catch(() => toast(t("loadFailed"), "err"));
+}
+function importCliLogin(mode = "relogin") {
+  const btn = $("btn-add-cli");
+  if (btn) btn.disabled = true;
+  api(`/api/login/cli?mode=${mode}`, { method: "POST" })
+    .then((r) => {
+      toast(`${t("cliImportOk")}${r.name ? " · " + r.name : ""}`);
+      showLoginOverlay(false);
+      loadDashboard();
+      renderSettings().catch(() => {});
+      if (state.page === "overview") loadOverview(true).catch(() => {});
+    })
+    .catch((e) => toast(`${t("cliImportFail")}: ${e.message}`, "err"))
+    .finally(() => { if (btn) btn.disabled = false; });
+}
+
 /* ---------------- 登录状态 ---------------- */
 let loginPollTimer = null;
 function showLoginOverlay(show) {
@@ -1712,6 +1791,13 @@ function bindEvents() {
   if (apkLogin) apkLogin.addEventListener("click", () => promptApiKey("relogin"));
   const apkAdd = $("btn-add-apikey");
   if (apkAdd) apkAdd.addEventListener("click", () => promptApiKey("add"));
+  // 浏览器授权登录 (复用系统浏览器登录态) + CLI 导入
+  const browserLogin = $("btn-login-browser");
+  if (browserLogin) browserLogin.addEventListener("click", () => promptBrowserAuth("relogin"));
+  const browserAdd = $("btn-add-browser");
+  if (browserAdd) browserAdd.addEventListener("click", () => promptBrowserAuth("add"));
+  const cliAdd = $("btn-add-cli");
+  if (cliAdd) cliAdd.addEventListener("click", () => importCliLogin("add"));
   bindTitlebar();
   bindWindowResize();
 }
