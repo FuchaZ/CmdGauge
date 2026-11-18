@@ -47,6 +47,8 @@ const I18N = {
     setAppearance: "外观", theme: "主题", themeDesc: "亮色 / 深色，顶栏按钮快捷切换",
     light: "浅色", dark: "深色", currency: "默认货币", currencyDesc: "费用主显示货币（实时汇率）",
     language: "语言 / Language", languageDesc: "界面显示语言",
+    numberUnit: "数字单位", numberUnitDesc: "Token 数量的进位与单位显示",
+    unitEn: "英文 (K / M / B)", unitZh: "中文 (万 / 亿)",
     setData: "数据", dataDir: "数据目录", syncInfo: "同步记录",
     officialPage: "官方用量页", openInBrowser: "在浏览器打开",
     aboutTitle: "关于", aboutIntro: "简介",
@@ -100,7 +102,7 @@ const I18N = {
     logoutConfirm: "退出将清除本地凭证与全部缓存数据，确定退出？", quit: "退出",
     quotaFail: "额度获取失败", retryTip: "点击右上角刷新重试",
     syncIntervalSet: "同步间隔已设为", syncRangeUpdated: "本地保留范围已更新",
-    trendHint: "30 天", billingPeriod: "账单周期", daysLeft: "天后重置",
+    trendHint: "30 天", trend7d: "7 天", billingPeriod: "账单周期", daysLeft: "天后重置",
     plan: "套餐", monthlyGranted: "月度额度",
     setUsers: "用户管理", addUser: "添加用户", addUserTip: "登录新的 Command Code 账号并保存到本机",
     userSwitchTip: "切换用户", userCountTip: "已登录用户数",
@@ -161,6 +163,8 @@ const I18N = {
     setAppearance: "Appearance", theme: "Theme", themeDesc: "Light / Dark, quick toggle in top bar",
     light: "Light", dark: "Dark", currency: "Currency", currencyDesc: "Primary currency for costs (live FX rate)",
     language: "Language", languageDesc: "Interface language",
+    numberUnit: "Number Unit", numberUnitDesc: "Token number units",
+    unitEn: "English (K / M / B)", unitZh: "Chinese (万 / 亿)",
     setData: "Data", dataDir: "Data Directory", syncInfo: "Sync History",
     officialPage: "Official Usage Page", openInBrowser: "Open in Browser",
     aboutTitle: "About", aboutIntro: "Intro",
@@ -214,7 +218,7 @@ const I18N = {
     logoutConfirm: "This will clear local credentials and all cached data. Continue?", quit: "Logout",
     quotaFail: "Quota fetch failed", retryTip: "Click refresh in top bar to retry",
     syncIntervalSet: "Sync interval set to", syncRangeUpdated: "Local retention updated",
-    trendHint: "30 days", billingPeriod: "Billing period", daysLeft: "days to reset",
+    trendHint: "30 days", trend7d: "7 days", billingPeriod: "Billing period", daysLeft: "days to reset",
     plan: "Plan", monthlyGranted: "Monthly credits",
     setUsers: "User Management", addUser: "Add User", addUserTip: "Sign in with another Command Code account",
     userSwitchTip: "Switch user", userCountTip: "Logged-in users",
@@ -246,6 +250,7 @@ let state = {
   data: null,
   exchangeRate: 7.0,
   currency: "USD",
+  numberUnit: "en",  // 数字单位: en (K/M/B) / zh (万/亿)
   darkMode: false,
   syncTimer: null,
   quotaRetryTimer: null,
@@ -266,10 +271,28 @@ const PLAN_NAMES = {
 /* ---------------- 格式化 ---------------- */
 function fmtTokens(n) {
   n = Number(n) || 0;
-  if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";
-  if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
-  if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
-  return String(Math.round(n));
+  // 数字单位偏好: 中文按 1e4/1e8 进「万/亿」, 英文按 1e3/1e6/1e9 进 k/M/B
+  const scales = state.numberUnit === "zh"
+    ? [[1e8, "亿", 2], [1e4, "万", 2]]
+    : [[1e9, "B", 2], [1e6, "M", 2], [1e3, "k", 1]];
+  return fmtScaled(n, scales);
+}
+/* 按档位表 (除数/单位/小数位, 从大到小) 格式化数字.
+   选档后必须回查**舍入后**是否够到上一档: 999999 在 k 档保留 1 位小数会进位成
+   "1000.0k", 应显示 "1.00M"; 中文同理 (99999999 -> "1.00亿" 而非 "10000.00万")。*/
+function fmtScaled(n, scales) {
+  let idx = -1;
+  for (let i = 0; i < scales.length; i++) {
+    if (n >= scales[i][0]) { idx = i; break; }
+  }
+  if (idx < 0) return String(Math.round(n));
+  const [div, unit, digits] = scales[idx];
+  // 浮点容差: 999.999*1000 未必严格等于 1000000
+  if (idx > 0 && Number((n / div).toFixed(digits)) * div >= scales[idx - 1][0] - div * 1e-6) {
+    const [pdiv, punit, pdigits] = scales[idx - 1];
+    return (n / pdiv).toFixed(pdigits) + punit;
+  }
+  return (n / div).toFixed(digits) + unit;
 }
 function fmtInt(n) { return Number(n || 0).toLocaleString("en-US"); }
 /* Command Code 按美元计费且单次成本常小到 1e-5, 分档保留精度 */
@@ -353,7 +376,7 @@ async function api(path, opts = {}) {
 /* ---------------- 语言切换 ---------------- */
 function applyLang(l) {
   lang = l === "en" ? "en" : "zh";
-  try { localStorage.setItem("cmdgauge-lang", lang); } catch (e) { /* ignore */ }
+  persistPref("lang", lang);
   document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
   document.querySelectorAll("[data-i18n]").forEach((el) => {
     el.textContent = t(el.dataset.i18n);
@@ -587,23 +610,25 @@ function bindWindowResize() {
   window.addEventListener("blur", cancelResize);
 }
 
-/* ---------------- 主题 / 货币 ---------------- */
-function applyDarkMode(on) {
-  state.darkMode = on;
-  document.documentElement.dataset.theme = on ? "dark" : "light";
-  $("tb-theme").innerHTML = `◐ <span data-i18n="${on ? "themeLight" : "themeDark"}">${on ? t("themeLight") : t("themeDark")}</span>`;
-  try { localStorage.setItem("cmdgauge-dark", on ? "1" : "0"); } catch (e) { /* ignore */ }
-  syncThemePills();
-  refreshIcons();
-  rerenderCharts();
+/* ---------------- 显示偏好持久化 ----------------
+   localStorage 按 origin 隔离, 而本机服务每次启动都用随机端口 (server.start_server
+   的 port=0), 重开即整块失效 —— 「选了人民币重开变回美元」正是这个原因。
+   所以服务端 /api/settings 才是权威, localStorage 只作同源缓存与旧值迁移来源。*/
+function persistPref(key, value) {
+  const lsKey = { currency: "cmdgauge-currency", theme: "cmdgauge-dark", lang: "cmdgauge-lang", number_unit: "cmdgauge-unit" }[key];
+  if (lsKey) {
+    try {
+      localStorage.setItem(lsKey, key === "theme" ? (value === "dark" ? "1" : "0") : value);
+    } catch (e) { /* ignore */ }
+  }
+  // 服务端已是该值就不写: 启动时会回读一次, 避免无谓的 PUT
+  if (!state.settings || state.settings[key] === value) return;
+  state.settings = { ...state.settings, [key]: value };
+  api("/api/settings", { method: "PUT", body: JSON.stringify({ [key]: value }) }).catch(() => {});
 }
-function syncThemePills() {
-  document.querySelectorAll("#set-theme-pills .pill").forEach((b) => b.classList.toggle("active", b.dataset.v === (state.darkMode ? "dark" : "light")));
-}
-function applyCurrency(cur) {
-  state.currency = cur === "CNY" ? "CNY" : "USD";
-  document.querySelectorAll("#set-currency-pills .pill").forEach((b) => b.classList.toggle("active", b.dataset.v === state.currency));
-  try { localStorage.setItem("cmdgauge-currency", state.currency); } catch (e) { /* ignore */ }
+
+/* 货币 / 单位 / 语言切换后需要重绘的公共部分 */
+function rerenderAfterPrefChange() {
   if (!state.data) return;
   rerenderCharts();
   renderUsageBlocks(state.data.quota);
@@ -615,6 +640,31 @@ function applyCurrency(cur) {
   if (state.page === "overview") loadOverview(true).catch(() => {});
 }
 
+function applyDarkMode(on) {
+  state.darkMode = on;
+  document.documentElement.dataset.theme = on ? "dark" : "light";
+  $("tb-theme").innerHTML = `◐ <span data-i18n="${on ? "themeLight" : "themeDark"}">${on ? t("themeLight") : t("themeDark")}</span>`;
+  persistPref("theme", on ? "dark" : "light");
+  syncThemePills();
+  refreshIcons();
+  rerenderCharts();
+}
+function syncThemePills() {
+  document.querySelectorAll("#set-theme-pills .pill").forEach((b) => b.classList.toggle("active", b.dataset.v === (state.darkMode ? "dark" : "light")));
+}
+function applyCurrency(cur) {
+  state.currency = cur === "CNY" ? "CNY" : "USD";
+  document.querySelectorAll("#set-currency-pills .pill").forEach((b) => b.classList.toggle("active", b.dataset.v === state.currency));
+  persistPref("currency", state.currency);
+  rerenderAfterPrefChange();
+}
+function applyNumberUnit(unit) {
+  state.numberUnit = unit === "zh" ? "zh" : "en";
+  document.querySelectorAll("#set-unit-pills .pill").forEach((b) => b.classList.toggle("active", b.dataset.v === state.numberUnit));
+  persistPref("number_unit", state.numberUnit);
+  rerenderAfterPrefChange();
+}
+
 /* ---------------- 页面路由 ---------------- */
 function switchPage(page) {
   state.page = page;
@@ -623,7 +673,7 @@ function switchPage(page) {
   document.querySelectorAll(".side-item").forEach((b) => b.classList.toggle("active", b.dataset.page === page));
   if (page === "home" || page === "stats") loadDashboard();
   if (page === "overview") loadOverview().catch(() => {});
-  if (page === "records") { loadDays().catch(() => {}); loadRecords().catch(() => {}); }
+  if (page === "records") { syncRecordsLayout(); loadDays().catch(() => {}); loadRecords().catch(() => {}); }
   if (page === "settings") renderSettings();
 }
 
@@ -750,7 +800,19 @@ function chartToday(trend) {
     options: {
       responsive: false, maintainAspectRatio: false,
       interaction: { mode: "index", intersect: false },
-      plugins: { legend: { labels: { usePointStyle: true, boxWidth: 8, font: { size: 11 }, color: cssVar("--text2") } } },
+      plugins: {
+        legend: { labels: { usePointStyle: true, boxWidth: 8, font: { size: 11 }, color: cssVar("--text2") } },
+        tooltip: {
+          callbacks: {
+            // 除 token 数外再标出对应的金额 (输入成本 / 输出成本, 按当前货币显示)
+            label: (item) => {
+              const d = trend[item.dataIndex] || {};
+              const cost = item.datasetIndex === 0 ? d.input_cost : d.output_cost;
+              return ` ${item.dataset.label}: ${fmtInt(item.parsed.y)} · ${fmtMoney(cost)}`;
+            },
+          },
+        },
+      },
       scales: {
         x: { grid: { display: false }, ticks: { color: cssVar("--text3"), font: { size: 10 }, maxTicksLimit: 8 } },
         y: { grid: { color: cssVar("--grid") }, ticks: { color: cssVar("--text3"), font: { size: 10 }, callback: (v) => fmtTokens(v) } },
@@ -843,13 +905,24 @@ function chartModel(models) {
 
 /* ---------------- 统计页: 用量趋势 ---------------- */
 let cTrend = null;
+/* 提示条文案跟随实际生效的范围 (取后端回显的 data.range: 非法参数会被回落成 30d) */
+function trendHintText(range) {
+  if (range === "today") return t("hours24");
+  if (range === "7d") return t("trend7d");
+  if (range === "all") return t("all");
+  return t("trendHint");
+}
 function chartTrend(trend) {
   const canvas = $("trend-chart");
   if (cTrend) cTrend.destroy();
+  const hint = $("trend-hint");
+  if (hint) hint.textContent = trendHintText(state.data?.range);
   if (!trend || !trend.length) { cTrend = null; return; }
+  // 「今天」时后端按小时返回 "HH:00" (trend_granularity=hour), 其余按天才截成 "MM-DD"
+  const hourly = state.data?.trend_granularity === "hour";
   cTrend = new Chart(canvas, {
     data: {
-      labels: trend.map((d) => d.date.slice(5)),
+      labels: trend.map((d) => (hourly ? d.date : d.date.slice(5))),
       datasets: [
         { type: "line", label: t("totalCost"), data: trend.map((d) => d.total_cost_usd), borderColor: COLOR.input, borderWidth: 2, pointRadius: 1.5, tension: 0.3, yAxisID: "y" },
         { type: "line", label: t("totalRequests"), data: trend.map((d) => d.request_count), borderColor: COLOR.output, borderWidth: 2, pointRadius: 1.5, tension: 0.3, yAxisID: "y1", borderDash: [4, 3] },
@@ -1041,7 +1114,8 @@ function renderAll(data) {
     renderDetail6(data.totals, data.cache);
     chartModel(data.models);
     chartTrend(data.trend);
-    $("trend-hint").textContent = t("trendHint");
+    // 「30 天」提示条改由 chartTrend 按 data.range 刷新, 这里不再写死,
+    // 否则会把跟随时期的动态文案覆盖回固定的 30 天。
   }
   $("tb-sync").textContent = data.logged_in
     ? `${t("lastSync")} ${fmtRelative(data.sync?.last_sync_at)} · ${fmtInt(data.sync?.total_records || 0)} ${t("records")}`
@@ -1741,6 +1815,7 @@ function bindEvents() {
   }));
   document.querySelectorAll("#set-theme-pills .pill").forEach((b) => b.addEventListener("click", () => applyDarkMode(b.dataset.v === "dark")));
   document.querySelectorAll("#set-currency-pills .pill").forEach((b) => b.addEventListener("click", () => applyCurrency(b.dataset.v)));
+  document.querySelectorAll("#set-unit-pills .pill").forEach((b) => b.addEventListener("click", () => applyNumberUnit(b.dataset.v)));
   document.querySelectorAll("#set-lang-pills .pill").forEach((b) => b.addEventListener("click", () => applyLang(b.dataset.v)));
   $("set-auto-sync").addEventListener("change", (e) => {
     state.settings.auto_sync = e.target.checked;
@@ -1858,6 +1933,39 @@ function safeResize(chart) {
   if (!chart || !chart.canvas) return;
   fitChartCanvas(chart.canvas, chart);
 }
+/* 记录页行高 + 每页条数跟随窗口高度。
+   行高: 原实现 tr 用 calc((100% - 28px)/7), 百分比按表格自身高度解析 —— 表格
+   高度又由行撑出, 循环参照只能停在内容高 (44px), 窗口一矮就整体溢出、页面开始
+   滚动, 视觉上像「渲染只跟着窗口变大走」。表格必须保持真实 table 显示
+   (display:flex 会拆掉列对齐算法), 所以这里量出单卡可用高度后把行高写成像素
+   CSS 变量 --rec-row-h (无循环参照); height 在表格布局里是最小高度, 富余高度
+   会被均分回各行, 大窗口下照样弹满卡片。
+   每页条数: 行有内容下限 (状态徽章撑出的 ~44px, 紧凑样式 ~34px), 最小窗口
+   680px 下 7 行塞不下, 按可用高度算出能放下的行数 (3~10), 塞不下就减行数
+   而不是裁掉末行。实测 chrome = 卡片头 40 + 表头 28 + 分页条 44 (紧凑 ~108)。 */
+const REC_ROW_FLOOR = 44;    // 行内容下限: 状态徽章 33px + 上下内边距 10px + 边框
+const REC_ROW_FLOOR_COMPACT = 34; // @media(max-height:820px) 紧凑内边距下
+const REC_CHROME = 112;      // 卡片头 40 + 表头 28 + 分页条 44 (+ 表格外边距)
+const REC_CHROME_COMPACT = 108;
+function syncRecordsLayout() {
+  const page = document.getElementById("page-records");
+  const card = page && page.querySelector(".card.records");
+  if (!page || page.hidden || !card || !card.clientHeight) return;  // 未渲染/隐藏
+  const compact = window.matchMedia("(max-height: 820px)").matches;
+  const floor = compact ? REC_ROW_FLOOR_COMPACT : REC_ROW_FLOOR;
+  const usable = Math.max(0, card.clientHeight - (compact ? REC_CHROME_COMPACT : REC_CHROME));
+  page.style.setProperty("--rec-row-h", floor + "px");
+  // 每页条数跟随可用高度 (3~10), 变了就回到第一页重拉两张表
+  const n = Math.max(3, Math.min(10, Math.floor(usable / floor)));
+  if (n !== state.records.pageSize || n !== state.days.pageSize) {
+    state.records.pageSize = n;
+    state.days.pageSize = n;
+    state.records.page = 1;
+    state.days.page = 1;
+    loadRecords().catch(() => {});
+    loadDays().catch(() => {});
+  }
+}
 let resizeTimer = null;
 window.addEventListener("resize", () => {
   clearTimeout(resizeTimer);
@@ -1868,24 +1976,40 @@ window.addEventListener("resize", () => {
       safeResize(cTrend);
     }
     if (!document.getElementById("page-overview").hidden) safeResize(cOvTrendChart);
+    syncRecordsLayout();
   }, 250);
 });
 
 /* ---------------- 启动 ---------------- */
 let APP_VERSION = "";
 (async function init() {
-  let dark = false, cur = "USD", l = "zh";
+  /* 显示偏好的加载顺序: localStorage 按 origin 隔离, 而本机服务每次启动都是随机端口,
+     重开即整块为空 —— 所以 localStorage 有值就用它 (同源缓存/旧值迁移), 否则回落到
+     服务端 /api/settings 里存的选择, 保证「选人民币重开仍是人民币」。 */
+  let dark = false, cur = "USD", l = "zh", unit = "en";
+  let lsDark = null, lsCur = null, lsLang = null, lsUnit = null;
   try {
-    dark = localStorage.getItem("cmdgauge-dark") === "1";
-    cur = localStorage.getItem("cmdgauge-currency") || "USD";
-    l = localStorage.getItem("cmdgauge-lang") || "zh";
+    lsDark = localStorage.getItem("cmdgauge-dark");
+    lsCur = localStorage.getItem("cmdgauge-currency");
+    lsLang = localStorage.getItem("cmdgauge-lang");
+    lsUnit = localStorage.getItem("cmdgauge-unit");
   } catch (e) { /* ignore */ }
+  if (lsDark != null) dark = lsDark === "1";
+  if (lsCur) cur = lsCur;
+  if (lsLang) l = lsLang;
+  if (lsUnit) unit = lsUnit;
   try { const v = await api("/api/version"); APP_VERSION = v.version || ""; } catch (e) { /* ignore */ }
+  try { state.settings = await api("/api/settings"); } catch (e) { /* ignore */ }
+  const s = state.settings || {};
+  if (lsDark == null && s.theme) dark = s.theme === "dark";
+  if (!lsCur && s.currency) cur = s.currency;
+  if (!lsLang && s.lang) l = s.lang;
+  if (!lsUnit && s.number_unit) unit = s.number_unit;
   applyLang(l);
   applyDarkMode(dark);
   applyCurrency(cur);
+  applyNumberUnit(unit);
   bindEvents();
-  try { state.settings = await api("/api/settings"); } catch (e) { /* ignore */ }
   syncSettingsPills();
   $("set-auto-sync").checked = state.settings.auto_sync !== false;
   $("set-overview-panel").checked = state.settings.show_accounts_panel === true;

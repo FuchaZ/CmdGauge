@@ -790,6 +790,18 @@ def _handle_api(handler: BaseHTTPRequestHandler, path: str, query: dict[str, lis
             if fb:
                 totals = fb
                 totals_source = "billing-period"
+        # 用量趋势跟随所选时期: 原先写死 daily_stats(30), 选「今天」也画 30 天横轴,
+        # 横轴上全是 0、只有末尾一两天有数据 (用户反馈「趋势与选择的时期不匹配」)。
+        trend: list[Any] = []
+        trend_granularity = "day"
+        if totals_source == "records":
+            if period == "today":
+                # 「今天」按小时画 24 个点, 口径与首页今日趋势一致
+                trend, trend_granularity = db.hourly_stats(active_id), "hour"
+            elif period in ("7d", "30d"):
+                trend = db.daily_stats(7 if period == "7d" else 30, active_id)
+            else:  # all: 按实际数据跨度, 否则只有两天数据却要补满 365 天的 0
+                trend = db.daily_stats(db.span_days(active_id), active_id)
         _json_response(
             handler,
             {
@@ -806,7 +818,8 @@ def _handle_api(handler: BaseHTTPRequestHandler, path: str, query: dict[str, lis
                 "today": totals if totals_source == "billing-period" else db.totals("today", active_id),
                 "cache": db.cache_stats(period, active_id),
                 "daily": db.daily_stats(7, active_id) if totals_source == "records" else [],
-                "trend": db.daily_stats(30, active_id) if totals_source == "records" else [],
+                "trend": trend,
+                "trend_granularity": trend_granularity,
                 "today_trend": db.today_trend(active_id) if totals_source == "records" else [],
                 "models": models if totals_source == "records" else [],
                 "sync": db.get_sync_state(),

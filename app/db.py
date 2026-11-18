@@ -841,6 +841,21 @@ _DEFAULT_SETTINGS: dict[str, Any] = {
     "window_days": 60,  # 本地保留窗口: 30/60/90/180, None=全部
     "auto_sync": True,  # 自动增量同步开关
     "show_accounts_panel": False,  # 账户总览面板开关
+    # 显示偏好: 浏览器 localStorage 按 origin 隔离, 而本机服务每次启动都用随机端口
+    # (server.start_server(port=0)), 重开即整块失效 —— 所以这几项以服务端为准,
+    # 前端 localStorage 只作同源缓存与旧值迁移来源, 否则重开就回落默认货币。
+    "currency": "USD",  # 费用主显示货币: USD / CNY
+    "theme": "light",  # 界面主题: light / dark
+    "lang": "zh",  # 界面语言: zh / en
+    "number_unit": "en",  # 数字单位: en (K/M/B) / zh (万/亿)
+}
+
+# 显示偏好的合法取值: 非法值直接忽略 (保留上一次有效值), 不让脏数据写进 settings
+_SETTINGS_ENUMS: dict[str, tuple[str, ...]] = {
+    "currency": ("USD", "CNY"),
+    "theme": ("light", "dark"),
+    "lang": ("zh", "en"),
+    "number_unit": ("en", "zh"),
 }
 
 
@@ -908,6 +923,10 @@ def save_settings(payload: dict[str, Any]) -> dict[str, Any]:
                     current[key] = value
                 else:
                     current[key] = str(value).strip().lower() in ("1", "true", "yes", "on", "是")
+            elif key in _SETTINGS_ENUMS:
+                # 显示偏好只接受枚举内的值: 越界值静默忽略, 界面保持上一次的有效选择
+                if isinstance(value, str) and value in _SETTINGS_ENUMS[key]:
+                    current[key] = value
             else:
                 current[key] = value
         out = dict(raw)
@@ -1087,7 +1106,9 @@ def today_trend(account_id: Optional[int] = None) -> list[dict[str, Any]]:
                   SUM(input_tokens) AS input,
                   SUM(output_tokens) AS output,
                   COUNT(*) AS requests,
-                  SUM(cost_usd) AS cost
+                  SUM(cost_usd) AS cost,
+                  SUM(input_cost) AS input_cost,
+                  SUM(output_cost) AS output_cost
            FROM usage_records
            WHERE account_id = ?
              AND substr(datetime(created_at, 'localtime'), 1, 10) = date('now', 'localtime')
@@ -1105,9 +1126,58 @@ def today_trend(account_id: Optional[int] = None) -> list[dict[str, Any]]:
                 "output": int(r["output"]) if r else 0,
                 "requests": int(r["requests"]) if r else 0,
                 "cost": round(float(r["cost"] or 0.0), 6) if r else 0.0,
+                # 分项金额: 今日趋势 tooltip 要在 token 数旁标出「对应的金额」
+                "input_cost": round(float(r["input_cost"] or 0.0), 6) if r else 0.0,
+                "output_cost": round(float(r["output_cost"] or 0.0), 6) if r else 0.0,
             }
         )
     return result
+
+
+def hourly_stats(account_id: Optional[int] = None) -> list[dict[str, Any]]:
+    """今日逐小时聚合, 字段口径与 daily_stats 对齐.
+
+    供「用量趋势」在 range=today 时画 24 小时 —— 原先无论选什么时期都返回 30 天,
+    选「今天」却画出横轴 30 天、只有末尾两天有数据的图。``date`` 放 "HH:00",
+    前端按 trend_granularity 决定是否截取成 MM-DD。
+    """
+    aid = _resolve_account_id(account_id)
+    rows = get_db().execute(
+        f"""SELECT CAST(strftime('%H', datetime(created_at, 'localtime')) AS INTEGER) AS h,
+                   {_SUM_SQL}
+            FROM usage_records
+            WHERE account_id = ?
+              AND substr(datetime(created_at, 'localtime'), 1, 10) = date('now', 'localtime')
+            GROUP BY h""",
+        (aid,),
+    ).fetchall()
+    by_hour = {int(r["h"]): r for r in rows}
+    result: list[dict[str, Any]] = []
+    for h in range(24):
+        item = _metrics_from_row(by_hour.get(h))
+        item["date"] = f"{h:02d}:00"
+        result.append(item)
+    return result
+
+
+def span_days(account_id: Optional[int] = None) -> int:
+    """最早一条记录距今的天数 (至少 1, 上限 365): 「全部」范围的趋势图跨度.
+
+    直接给 365 会让只有两天数据的图被大片补 0 拉平, 与「时期不匹配」同一种观感。
+    """
+    aid = _resolve_account_id(account_id)
+    row = get_db().execute(
+        """SELECT CAST(julianday('now', 'localtime')
+                      - julianday(substr(datetime(MIN(created_at), 'localtime'), 1, 10))
+                      AS INTEGER) AS d
+           FROM usage_records
+           WHERE account_id = ?""",
+        (aid,),
+    ).fetchone()
+    if row is None or row["d"] is None:
+        return 1
+    # +1 含当天 (差 0 天也要画出今天这一个点)
+    return max(1, min(int(row["d"]) + 1, 365))
 
 
 # ---------------------------------------------------------------------------
