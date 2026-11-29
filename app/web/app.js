@@ -466,43 +466,76 @@ function bindTitlebar() {
   $("tb-max").addEventListener("click", () => { toggleMaximize(); });
   $("tb-close").addEventListener("click", async () => { const a = await pywebviewApi(); if (a) a.close(); });
   $("tb-theme").addEventListener("click", () => applyDarkMode(document.documentElement.dataset.theme !== "dark"));
-  // 双击标题栏切换最大化 (Windows 习惯); 按钮/用户菜单上的双击照旧
-  document.querySelector(".tb").addEventListener("dblclick", (e) => {
-    if (e.target.closest("button, a, #user-menu, .user-switch")) return;
-    toggleMaximize();
+  const tb = document.querySelector(".tb");
+  /* 双击标题栏切换最大化 (Windows 习惯): 原生拖拽后页面收不到 mouseup, 系统
+     dblclick 事件不可靠, 改用 mousedown 时间戳自判; 按钮/用户菜单上照旧不触发 */
+  let lastDown = 0;
+  tb.addEventListener("mousedown", async (e) => {
+    if (e.button !== 0) return;
+    if (e.target.closest("button, a, #user-menu")) return;
+    e.preventDefault();
+    const now = Date.now();
+    if (now - lastDown < 500) {
+      lastDown = 0;
+      toggleMaximize();
+      return;
+    }
+    lastDown = now;
+    /* 拖动首选系统原生模态拖拽: mousedown 一次桥调用 (drag_window), 后端在 UI
+       线程 ReleaseCapture + WM_NCLBUTTONDOWN+HTCAPTION 进系统 SC_MOVE 循环 ——
+       拖动期间零 IPC, 光标以原生速率跟手; 快拖出窗/跨屏/DPI 全由系统处理, Win11
+       拖到屏幕顶还能呼出 Snap 布局。桥未就绪/后端返回 false (最大化/失败) →
+       增量 fallback。最大化必走增量: 窗口矩形是后端摆的"假最大化", 原生循环
+       没有"拖离最大化自动还原"语义, 直接拖会瞬移 (move_by 会先还原再拖)。 */
+    if (!maximized) {
+      try {
+        const a = await pywebviewApi();
+        const ok = a && a.drag_window ? await a.drag_window() : false;
+        if (ok) return;
+      } catch (err) { /* 桥失败 → 增量 fallback */ }
+    }
+    startTitlebarDrag(e);
   });
 
-  /* 标题栏拖动 (自实现, 替代 pywebview easy_drag):
+  /* 增量 fallback (最大化/桥未就绪/原生失败时), 替代 pywebview easy_drag:
      Chromium/WebView2 的 e.screenX/screenY 是 DIP(逻辑像素), 而后端 move_by 用
      GetWindowRect/SetWindowPos 的物理像素坐标系 —— 增量必须乘 devicePixelRatio
      换算, 否则高 DPI/缩放屏上窗口只以鼠标的 1/scale 速度移动 ("不跟手")。
-     物理像素以浮点累积、发整数、留小数余量到下一帧, 保证无取整漂移。 */
+     物理像素以浮点累积、发整数、留小数余量到下一帧, 保证无取整漂移;
+     moving 限制在途桥调用 ≤1 —— 快拖时调用在桥上积压会让窗口追不上光标、停手滑行。 */
   let drag = null;
   let pending = { x: 0, y: 0 };  // 物理像素 (含小数余量)
   let rafId = null;
+  let moving = false;
+  function startTitlebarDrag(e) {
+    drag = { lx: e.screenX, ly: e.screenY, dpr: window.devicePixelRatio || 1 };
+    pending = { x: 0, y: 0 };
+  }
   function cancelDrag() {
-    drag = null;
+    drag = null;  // 先清标志: flushDrag 发出剩余增量后不再续帧
     if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
     flushDrag();
   }
   function flushDrag() {
     rafId = null;
+    if (moving && drag) { rafId = requestAnimationFrame(flushDrag); return; }  // 在途: 下一帧再发
     if (!pending.x && !pending.y) return;
     const dx = Math.round(pending.x), dy = Math.round(pending.y);
     pending.x -= dx; pending.y -= dy;  // 保留小数余量
     if (!dx && !dy) return;
-    pywebviewApi().then((a) => { if (a && a.move_by) a.move_by(dx, dy); });
+    moving = true;
+    pywebviewApi().then((a) => {
+      if (a && a.move_by) {
+        Promise.resolve(a.move_by(dx, dy)).catch(() => {}).finally(() => { moving = false; });
+      } else {
+        moving = false;
+      }
+    }).catch(() => { moving = false; });
   }
-  document.querySelector(".tb").addEventListener("mousedown", (e) => {
-    if (e.button !== 0) return;
-    if (e.target.closest("button, a, #user-menu")) return;
-    drag = { lx: e.screenX, ly: e.screenY, dpr: window.devicePixelRatio || 1 };
-    pending = { x: 0, y: 0 };
-    e.preventDefault();
-  });
   window.addEventListener("mousemove", (e) => {
     if (!drag) return;
     if (!(e.buttons & 1)) { cancelDrag(); return; }  // 按键已释放(mouseup 丢失): 终止幽灵拖动
+    drag.dpr = window.devicePixelRatio || 1;  // 实时读: 跨屏拖动时缩放率可能中途变
     pending.x += (e.screenX - drag.lx) * drag.dpr;
     pending.y += (e.screenY - drag.ly) * drag.dpr;
     drag.lx = e.screenX;
@@ -535,6 +568,7 @@ let resizeLast = { lx: 0, ly: 0 };
 let resizePending = { x: 0, y: 0 };  // 物理像素 (含小数余量)
 let resizeDpr = 1;
 let resizeRaf = null;
+let resizing = false;  // 在途 resize_by ≤1: 桥积压防护 (同标题栏 fallback 的 moving)
 
 /* 八向抓取层: 每块自带 cursor, 悬停即变形; mousedown 委托到层容器 */
 function buildResizeGrips() {
@@ -571,11 +605,19 @@ function setResizeCursor(edge) {
 function flushResize() {
   resizeRaf = null;
   if (!resizeEdge || (!resizePending.x && !resizePending.y)) return;
+  if (resizing) { resizeRaf = requestAnimationFrame(flushResize); return; }  // 在途: 下一帧再发
   const dx = Math.round(resizePending.x), dy = Math.round(resizePending.y);
   resizePending.x -= dx; resizePending.y -= dy;  // 保留小数余量
   if (!dx && !dy) return;
   const edge = resizeEdge;
-  pywebviewApi().then((a) => { if (a && a.resize_by) a.resize_by(edge, dx, dy); });
+  resizing = true;
+  pywebviewApi().then((a) => {
+    if (a && a.resize_by) {
+      Promise.resolve(a.resize_by(edge, dx, dy)).catch(() => {}).finally(() => { resizing = false; });
+    } else {
+      resizing = false;
+    }
+  }).catch(() => { resizing = false; });
 }
 function cancelResize() {
   if (!resizeEdge) return;
@@ -586,27 +628,29 @@ function cancelResize() {
 }
 function bindWindowResize() {
   const layer = buildResizeGrips();
-  layer.addEventListener("mousedown", (e) => {
+  layer.addEventListener("pointerdown", (e) => {
     const edge = (e.target && e.target.dataset && e.target.dataset.edge) || "";
     if (!edge || e.button !== 0) return;
+    layer.setPointerCapture(e.pointerId);  // 捕获后指针滑出窗口事件不断流: 拖快不冻结、回窗不突跳
     resizeEdge = edge;
     resizeDpr = window.devicePixelRatio || 1;
     resizeLast = { lx: e.screenX, ly: e.screenY };
     resizePending = { x: 0, y: 0 };
     setResizeCursor(edge);
     e.preventDefault();
-    e.stopPropagation();  // 阻止标题栏拖动
   });
-  window.addEventListener("mousemove", (e) => {
+  window.addEventListener("pointermove", (e) => {
     if (!resizeEdge) return;
-    if (!(e.buttons & 1)) { cancelResize(); return; }  // mouseup 丢失兜底
+    if (!(e.buttons & 1)) { cancelResize(); return; }  // 按键已释放兜底
+    resizeDpr = window.devicePixelRatio || 1;  // 实时读: 跨屏拖动时缩放率可能中途变
     resizePending.x += (e.screenX - resizeLast.lx) * resizeDpr;
     resizePending.y += (e.screenY - resizeLast.ly) * resizeDpr;
     resizeLast.lx = e.screenX;
     resizeLast.ly = e.screenY;
     if (!resizeRaf) resizeRaf = requestAnimationFrame(flushResize);
   });
-  window.addEventListener("mouseup", cancelResize);
+  window.addEventListener("pointerup", cancelResize);
+  window.addEventListener("pointercancel", cancelResize);
   window.addEventListener("blur", cancelResize);
 }
 
@@ -895,12 +939,14 @@ function chartModel(models) {
       },
     },
   });
-  fitChartCanvas(canvas, cModel);
+  /* 排行列表必须先写进 DOM 再量图表尺寸: fitChartCanvas 按盒子当前高度 resize,
+     空列表量的高度偏大, 列表渲染后盒子被压回, 画布就盖到列表上 */
   $("mr-list").innerHTML = sorted.slice(0, 3).map((m, i) => `
     <div class="mr-item"><span class="mr-rank">#${i + 1}</span>
     <span class="mr-name">${modelIcon(m.model)}<span class="txt">${escapeHtml(m.model)}</span></span>
     <span class="mr-sub">${fmtInt(m.request_count)} ${t("requestsUnit")}${m.hit_rate != null ? ` · ${t("cacheHitRate")} ${fmtPercent(m.hit_rate)}` : ""}</span>
     <span class="mr-cost">${fmtMoney(m.total_cost_usd)}</span></div>`).join("");
+  fitChartCanvas(canvas, cModel);
 }
 
 /* ---------------- 统计页: 用量趋势 ---------------- */

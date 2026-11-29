@@ -2,6 +2,40 @@
 
 > 每个版本对应一个 GitHub Release；exe 一律在 `app/__init__.py` 的 `__version__` 改完之后重新打包。
 
+## v1.0.9
+
+**统计页矮窗口布局修复 + 标题栏拖动「不跟手」根治（改系统原生模态拖拽）**
+
+- **修复「模型排行列表悬浮在卡片外面」**：统计页窗口偏矮时，模型排行列表和用量趋势图的
+  下缘会整块从卡片底边溢出、悬浮在页面背景上（盖在趋势图横轴区域旁）。根因是两层：
+  ① Chart.js 以 `responsive:false` 创建图表时会立刻把 canvas 写成默认 **300×300**
+  （style + 属性），canvas 留在流内就会把 `.chart-box` 的 min-content 撑到 300px，
+  卡片被撑高、`fitChartCanvas` 量到的是被自己撑大的盒子，永远量不回去；② 统计页
+  `.two-col` 与两张卡片带 `min-height:0`，矮窗口下 flex 把这一行压到内容高以下，
+  内容自然从卡片底边漏出。现在图表 canvas 一律脱流（`position:absolute`，锚定
+  `.chart-box` 的内容区原点），不再参与布局，图表真正跟随盒子尺寸；同时去掉
+  `min-height:0`，行高以内容 min-content 为下限，放不下时由统计页自带的
+  `overflow-y:auto` 兜底滚动，不再溢出
+- **模型排行列表先行渲染再量图**：`chartModel()` 原先在列表写入 DOM 之前量图表尺寸，
+  空列表量出的高度偏大，画布会盖到列表区域；现在先填列表再 `fitChartCanvas`
+- **矮窗口紧凑档收紧图表下限**：`@media (max-height:820px)` 下模型用量图下限
+  180→150px、用量趋势图 240→190px（原先被 HTML 内联 `min-height` 顶住无法收紧），
+  最小窗口下仍一屏放下
+- **测试**：pytest 113 全通过（含新增 3 项 drag_window 守卫单测）；i18n 256 键 parity 通过；实测 1207×704 / 1207×756 /
+  1509×887 / 1100×620 四档视口下排行列表、两张图表均完整落在各自卡片内，矮窗口由
+  页面兜底滚动，缩放往返后布局自愈
+- **标题栏拖动「不跟手」根治：改系统原生模态拖拽**：旧方案 JS 每帧把增量经 pywebview
+  桥发给 move_by（rAF → 跨进程桥 → 工作线程 → 锁 → SetWindowPos），恒定滞后几十 ms；
+  快拖时调用在桥上积压 —— 窗口追不上光标、停手还会滑行；无指针捕获，光标滑出窗口
+  mousemove 断流拖动冻结、回窗又用旧起点算出大增量突跳。现在 mousedown 一次桥调用
+  drag_window()，后端投递 UI 线程 ReleaseCapture + WM_NCLBUTTONDOWN+HTCAPTION 进系统
+  SC_MOVE 模态循环：拖动期间零 IPC、原生速率跟手，跨屏/混合 DPI 由系统处理，Win11 拖
+  到屏幕顶可呼出 Snap 布局；进循环前探 GetAsyncKeyState，快速单击不会让窗口"粘"在光标上。
+  最大化时仍走增量方案（"假最大化"矩形 + 原生循环无"拖离最大化还原"语义，直接拖会瞬移；
+  move_by 先还原再拖），桥未就绪/失败自动回退增量。边缘 resize 同步升级：pointer 事件 +
+  setPointerCapture（不再冻结/突跳）+ 在途调用 ≤1 + devicePixelRatio 实时读（跨屏缩放
+  中途变化也正确）
+
 ## v1.0.8
 
 **显示偏好持久化修复 + 数字单位开关 + 趋势跟随所选时期**

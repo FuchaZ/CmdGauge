@@ -3,8 +3,11 @@
 覆盖: 保存的几何在显示器变化后的夹紧/丢弃, 以及边缘缩放的物理像素下限换算
 (本机实测 125% 缩放下 6px 热区难命中、min_size 逻辑像素与物理像素混用会夹不住)。
 """
+from types import SimpleNamespace
+
 from app.main import (
     WINDOW_MIN_SIZE,
+    WindowApi,
     _clamp_window_geometry,
     _compute_resized_rect,
 )
@@ -77,3 +80,48 @@ def test_resized_rect_grows_and_keeps_opposite_edge():
     left, top, right, bottom = _compute_resized_rect(100, 100, 1100, 800, "se", 200, 150, (900, 700))
     assert (left, top) == (100, 100)
     assert (right, bottom) == (1300, 950)
+
+
+class _FakeNative:
+    """BeginInvoke 计数 stub: 记录派发是否发生, 可让它抛异常 (不创建窗口)."""
+
+    def __init__(self, exc: Exception | None = None) -> None:
+        self.calls = 0
+        self._exc = exc
+
+    def BeginInvoke(self, action) -> None:
+        self.calls += 1
+        if self._exc is not None:
+            raise self._exc
+
+
+def test_drag_window_requires_window():
+    """未 bind 窗口时直接拒绝, 不派发任何东西。"""
+    api = WindowApi()
+    assert api._win is None
+    assert api.drag_window() is False
+
+
+def test_drag_window_rejected_when_maximized():
+    """最大化守卫必须先于 BeginInvoke: 此时绝不能碰 UI 线程派发。"""
+    api = WindowApi()
+    native = _FakeNative()
+    api._win = SimpleNamespace(native=native)
+    api._maximized = True
+    assert api.drag_window() is False
+    assert native.calls == 0
+
+
+def test_drag_window_degrades_when_dispatch_fails():
+    """派发链路失败要降级返回 False, 不能把异常抛给 js_api。
+
+    测试环境两种可能路径均应得到 False:
+    - `from System import Action` 不可用 → 方法在 BeginInvoke 前就返回 False;
+    - pythonnet 可用 → Action 构造成功, BeginInvoke 抛异常被吞掉返回 False
+      (委托从未执行, 不会触达真实 ReleaseCapture/SendMessageW)。
+    """
+    api = WindowApi()
+    native = _FakeNative(RuntimeError("no ui dispatcher"))
+    api._win = SimpleNamespace(native=native)
+    api._maximized = False
+    assert api.drag_window() is False

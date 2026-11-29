@@ -260,12 +260,24 @@ html[data-theme="dark"] .skeleton::after { background: linear-gradient(90deg, tr
 #page-records .sessions, #page-records .records { margin-bottom: 0; }
 .sessions .pager, .records .pager { padding: 8px 0 6px; }
 .sessions .card-h, .records .card-h { min-height: 40px; }
-/* 统计页: 底部两卡片弹性拉伸填满剩余空间, 消除底部空白 */
+/* 统计页: 底部两卡片弹性拉伸填满剩余空间, 消除底部空白。
+   卡片/两栏容器不再 min-height:0 —— 矮窗口下 flex 会把这一行压到内容高以下,
+   图表下缘 / 排行列表从卡片底边溢出、悬浮在页面背景上 (卡片不裁剪)。
+   去掉 min-height:0 后行高以内容 min-content 为下限, 放不下时由
+   #page-stats (overflow-y:auto) 兜底滚动。 */
 #page-stats { display: flex; flex-direction: column; }
-#page-stats .two-col { margin-bottom: 0; flex: 1; min-height: 0; align-items: stretch; grid-template-columns: 1fr 1.6fr; }
-#page-stats .model-rank, #page-stats .usage-trend { display: flex; flex-direction: column; min-height: 0; }
+#page-stats .two-col { margin-bottom: 0; flex: 1; align-items: stretch; grid-template-columns: 1fr 1.6fr; }
+#page-stats .model-rank, #page-stats .usage-trend { display: flex; flex-direction: column; }
 #page-stats .mr-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 #page-stats .chart-box { flex: 1; min-height: 180px; }
+/* 用量趋势图比模型用量图高一点 (无排行列表分走高度) */
+#page-stats .usage-trend .chart-box { min-height: 240px; }
+/* 图表 canvas 一律脱流: Chart.js 以 responsive:false 创建时会立刻把 canvas
+   写成默认 300×300 (含 style), 若让它留在流内, 盒子 min-content 被 300px
+   撑住 —— 矮窗口下排行列表与图表下缘整块溢出卡片底边 (悬浮在页面背景上),
+   fitChartCanvas 量到的是被自己撑大的盒子, 也永远量不回去。
+   脱流后 canvas 不再参与布局, fitChartCanvas 按盒子真实内容区定尺寸。 */
+.chart-box > canvas { position: absolute; top: 10px; left: 12px; }
 .model-rank { padding-bottom: 10px; }
 .seg { display: inline-flex; gap: 3px; background: var(--muted); padding: 3px; border-radius: 8px; }
 .seg button { border: none; background: transparent; padding: 4px 11px; border-radius: 6px; font-size: 12px; color: var(--text2); cursor: pointer; font-family: var(--font-sans); }
@@ -460,8 +472,12 @@ body.resizing * { cursor: inherit !important; }
   .kpi-v { font-size: 20px; }
   .kpi-s { margin-top: 1px; }
   /* 记录页: 行内容下限 (状态徽章) 决定表格最小高度, 矮窗口收紧内边距
-     让「一屏放下」的窗口高度下限再往下探一档 (行下限 ~44px -> ~33px) */
+     让「一屏放下」的窗口高度下限这一档再往下探 (行下限 ~44px -> ~33px) */
   #page-records .tbl td { padding-top: 3px; padding-bottom: 3px; }
   #page-records .tbl .badge { padding: 3px 10px; line-height: 1.35; }
   #page-records .pager { padding: 6px 0 4px; }
+  /* 统计页矮窗口: 收紧图表下限 (排行列表 ~98px + 卡片头 ~39px + 内边距 ≈ 313),
+     再矮才由页面兜底滚动 */
+  #page-stats .chart-box { min-height: 150px; }
+  #page-stats .usage-trend .chart-box { min-height: 190px; }
 }

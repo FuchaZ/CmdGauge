@@ -614,6 +614,51 @@ class WindowApi:
             pass
         return True
 
+    def drag_window(self) -> bool:
+        """标题栏按下 → 交给系统原生模态拖拽循环 (WM_NCLBUTTONDOWN + HTCAPTION)。
+
+        旧增量方案 (JS 每帧经 js_api 桥发 move_by → GetWindowRect/SetWindowPos)
+        的链路是 rAF → 跨进程桥 → 工作线程 → 锁 → SetWindowPos, 恒定滞后几十 ms;
+        快拖时调用在桥上积压, 窗口追不上光标、停手还会滑行; 无指针捕获, 光标滑出
+        窗口 mousemove 断流拖动冻结, 回窗又用旧起点算出大增量突跳。原生模态循环
+        下拖动期间零 IPC, 光标以原生速率跟随, 跨屏 / 混合 DPI 由系统处理, Win11
+        拖到屏幕顶还能呼出 Snap 布局。
+
+        必须投递到 UI 线程执行: js_api 回调在工作线程, 而 ReleaseCapture 作用于
+        调用线程的捕获队列 —— 只有 UI 线程能释放 WebView2 子窗口在 mousedown 时
+        持有的捕获, 否则模态循环收不到 mousemove, 窗口拖不动。快速单击时左键可能
+        已释放 (桥有跨进程延迟), 进循环前先探 GetAsyncKeyState, 否则循环会在无
+        按键状态下启动, 窗口会"粘"在光标上直到下一次点击。
+        """
+        if not self._win:
+            return False
+        if self._maximized:
+            # 假最大化 (矩形是 SetWindowPos 摆的): 原生循环没有"拖离最大化自动还原"
+            # 语义, 直接拖会瞬移 —— 返回 False 让前端走增量方案 (move_by 会先还原)
+            return False
+        try:
+            from System import Action  # pythonnet; pywebview WinForms 后端已加载 clr
+
+            def _do() -> None:
+                try:
+                    if not (ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000):
+                        return  # 左键已释放 (快速单击): 不进模态循环, 免得窗口粘住光标
+                    ctypes.windll.user32.ReleaseCapture()
+                    # 阻塞至拖拽结束 (模态循环自带消息泵, UI 线程仍响应其他消息)
+                    ctypes.windll.user32.SendMessageW(
+                        self._hwnd(), 0x00A1, 0x0002, 0,  # WM_NCLBUTTONDOWN, HTCAPTION
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    _mlog(f"[drag] native drag failed: {exc}")
+                finally:
+                    self._schedule_geometry_save()
+
+            self._win.native.BeginInvoke(Action(_do))
+        except Exception as exc:  # noqa: BLE001
+            _mlog(f"[drag] drag_window dispatch failed: {exc}")
+            return False
+        return True
+
     def resize_by(self, edge: str, dx: float, dy: float) -> bool:
         """边缘拖拽调整窗口大小 (frameless 窗口在 Windows 上无系统边框可拖).
 
